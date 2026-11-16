@@ -1351,13 +1351,17 @@ static int __init mshv_vtl_init(void)
 	int ret;
 	struct device *dev = mshv_dev.this_device;
 
+	mem_dev = root_device_register("mshv_vtl_memory");
+	if (IS_ERR(mem_dev))
+		return PTR_ERR(mem_dev);
+
 	/*
 	 * This creates /dev/mshv which provides functionality to create VTLs and partitions.
 	 */
 	ret = misc_register(&mshv_dev);
 	if (ret) {
 		dev_err(dev, "mshv device register failed: %d\n", ret);
-		goto free_dev;
+		goto free_mem;
 	}
 
 	tasklet_init(&msg_dpc, mshv_vtl_sint_on_msg_dpc, 0);
@@ -1402,29 +1406,8 @@ static int __init mshv_vtl_init(void)
 	if (ret)
 		goto free_hvcall;
 
-	/*
-	 * "mshv vtl mem dev" device is later used to setup VTL0 memory.
-	 */
-	mem_dev = kzalloc_obj(*mem_dev);
-	if (!mem_dev) {
-		ret = -ENOMEM;
-		goto free_low;
-	}
-
-	device_initialize(mem_dev);
-	dev_set_name(mem_dev, "mshv vtl mem dev");
-	ret = device_add(mem_dev);
-	if (ret) {
-		dev_err(dev, "mshv vtl mem dev add: %d\n", ret);
-		goto free_mem;
-	}
-
 	return 0;
 
-free_mem:
-	kfree(mem_dev);
-free_low:
-	misc_deregister(&mshv_vtl_low);
 free_hvcall:
 	misc_deregister(&mshv_vtl_hvcall_dev);
 free_sint:
@@ -1433,19 +1416,20 @@ free_synic:
 	hv_vtl_remove_synic();
 free_dev:
 	misc_deregister(&mshv_dev);
+free_mem:
+	root_device_unregister(mem_dev);
 
 	return ret;
 }
 
 static void __exit mshv_vtl_exit(void)
 {
-	device_del(mem_dev);
-	kfree(mem_dev);
 	misc_deregister(&mshv_vtl_low);
 	misc_deregister(&mshv_vtl_hvcall_dev);
 	misc_deregister(&mshv_vtl_sint_dev);
 	hv_vtl_remove_synic();
 	misc_deregister(&mshv_dev);
+	root_device_unregister(mem_dev);
 }
 
 module_init(mshv_vtl_init);
