@@ -315,18 +315,32 @@ void *memremap_pages(struct dev_pagemap *pgmap, int nid)
 	const int nr_range = pgmap->nr_range;
 	int error, i;
 
-	if (pgmap->flags & PGMAP_FOLIO_LIFETIME) {
-		if (WARN_ON_ONCE(pgmap->type != MEMORY_DEVICE_GENERIC ||
-				 pgmap_altmap(pgmap) || !pgmap->owner))
-			return ERR_PTR(-EINVAL);
-		WRITE_ONCE(pgmap->gup_state, PGMAP_GUP_DISABLED);
-	}
-
 	if (WARN_ONCE(!nr_range, "nr_range must be specified\n"))
 		return ERR_PTR(-EINVAL);
 	if (WARN_ONCE(pgmap->vmemmap_shift > MAX_FOLIO_ORDER,
 		      "requested folio size unsupported\n"))
 		return ERR_PTR(-EINVAL);
+
+	if (pgmap->flags & PGMAP_FOLIO_LIFETIME) {
+		if (WARN_ON_ONCE(nr_range < 0 ||
+				 pgmap->type != MEMORY_DEVICE_GENERIC ||
+				 pgmap_altmap(pgmap) || !pgmap->owner))
+			return ERR_PTR(-EINVAL);
+		for (i = 0; i < nr_range; i++) {
+			const struct range *range = &pgmap->ranges[i];
+			unsigned long nr = pgmap_vmemmap_nr(pgmap);
+
+			if (range->end < range->start || !range_len(range) ||
+			    !IS_ALIGNED(range->start, PAGE_SIZE) ||
+			    (range->end & (PAGE_SIZE - 1)) != PAGE_SIZE - 1 ||
+			    !IS_ALIGNED(PHYS_PFN(range->start), nr) ||
+			    !IS_ALIGNED(PHYS_PFN(range_len(range)), nr)) {
+				pr_err("memremap: managed range does not contain whole folios\n");
+				return ERR_PTR(-EINVAL);
+			}
+		}
+		WRITE_ONCE(pgmap->gup_state, PGMAP_GUP_DISABLED);
+	}
 
 	switch (pgmap->type) {
 	case MEMORY_DEVICE_PRIVATE:
