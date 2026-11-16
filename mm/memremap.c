@@ -5,6 +5,7 @@
 #include <linux/kasan.h>
 #include <linux/memory_hotplug.h>
 #include <linux/memremap.h>
+#include <linux/mutex.h>
 #include <linux/swap.h>
 #include <linux/mm.h>
 #include <linux/mmzone.h>
@@ -15,6 +16,7 @@
 #include "internal.h"
 
 static DEFINE_XARRAY(pgmap_array);
+static DEFINE_MUTEX(pgmap_array_lock);
 
 /*
  * The memremap() and memremap_pages() interfaces are alternately used
@@ -40,9 +42,33 @@ EXPORT_SYMBOL_GPL(memremap_compat_align);
 
 static void pgmap_array_delete(struct range *range)
 {
+	mutex_lock(&pgmap_array_lock);
 	xa_store_range(&pgmap_array, PHYS_PFN(range->start), PHYS_PFN(range->end),
 			NULL, GFP_KERNEL);
+	mutex_unlock(&pgmap_array_lock);
 	synchronize_rcu();
+}
+
+static int pgmap_array_insert(struct dev_pagemap *pgmap, struct range *range)
+{
+	unsigned long first = PHYS_PFN(range->start);
+	unsigned long last = PHYS_PFN(range->end);
+	unsigned long index = first;
+	int error;
+
+	mutex_lock(&pgmap_array_lock);
+	if (xa_find(&pgmap_array, &index, last, XA_PRESENT)) {
+		error = -EBUSY;
+	} else {
+		error = xa_err(xa_store_range(&pgmap_array, first, last,
+					      pgmap, GFP_KERNEL));
+		if (error)
+			xa_store_range(&pgmap_array, first, last, NULL, GFP_KERNEL);
+	}
+	mutex_unlock(&pgmap_array_lock);
+	if (error)
+		synchronize_rcu();
+	return error;
 }
 
 static unsigned long pfn_first(struct dev_pagemap *pgmap, int range_id)
@@ -146,26 +172,11 @@ static int pagemap_range(struct dev_pagemap *pgmap, struct mhp_params *params,
 {
 	const bool is_private = pgmap->type == MEMORY_DEVICE_PRIVATE;
 	struct range *range = &pgmap->ranges[range_id];
-	struct dev_pagemap *conflict_pgmap;
 	int error, is_ram;
 
 	if (WARN_ONCE(pgmap_altmap(pgmap) && range_id > 0,
 				"altmap not supported for multiple ranges\n"))
 		return -EINVAL;
-
-	conflict_pgmap = get_dev_pagemap(PHYS_PFN(range->start));
-	if (conflict_pgmap) {
-		WARN(1, "Conflicting mapping in same section\n");
-		put_dev_pagemap(conflict_pgmap);
-		return -ENOMEM;
-	}
-
-	conflict_pgmap = get_dev_pagemap(PHYS_PFN(range->end));
-	if (conflict_pgmap) {
-		WARN(1, "Conflicting mapping in same section\n");
-		put_dev_pagemap(conflict_pgmap);
-		return -ENOMEM;
-	}
 
 	is_ram = region_intersects(range->start, range_len(range),
 		IORESOURCE_SYSTEM_RAM, IORES_DESC_NONE);
@@ -177,8 +188,7 @@ static int pagemap_range(struct dev_pagemap *pgmap, struct mhp_params *params,
 		return -ENXIO;
 	}
 
-	error = xa_err(xa_store_range(&pgmap_array, PHYS_PFN(range->start),
-				PHYS_PFN(range->end), pgmap, GFP_KERNEL));
+	error = pgmap_array_insert(pgmap, range);
 	if (error)
 		return error;
 
