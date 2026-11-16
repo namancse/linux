@@ -115,6 +115,8 @@ struct dev_pagemap_ops {
  * Only generic device memory without an altmap is supported.
  */
 #define PGMAP_FOLIO_LIFETIME	BIT(1)
+/* Match a shared/decrypted userspace alias in the kernel direct mapping. */
+#define PGMAP_DECRYPTED		BIT(2)
 
 enum dev_pagemap_gup_state {
 	PGMAP_GUP_DISABLED,

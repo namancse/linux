@@ -3010,10 +3010,10 @@ static bool vm_mixed_ok(struct vm_area_struct *vma, unsigned long pfn)
 	return false;
 }
 
-vm_fault_t vmf_insert_mixed(struct vm_area_struct *vma, unsigned long addr,
-		unsigned long pfn)
+static vm_fault_t __vm_insert_mixed(struct vm_area_struct *vma,
+				    unsigned long addr, unsigned long pfn,
+				    pgprot_t pgprot)
 {
-	pgprot_t pgprot = vma->vm_page_prot;
 	int err;
 
 	if (!vm_mixed_ok(vma, pfn))
@@ -3060,7 +3060,6 @@ vm_fault_t vmf_insert_mixed(struct vm_area_struct *vma, unsigned long addr,
 
 	return VM_FAULT_NOPAGE;
 }
-EXPORT_SYMBOL(vmf_insert_mixed);
 
 vm_fault_t vmf_insert_page_mkwrite(struct vm_fault *vmf, struct page *page,
 			bool write)
@@ -3081,6 +3080,33 @@ vm_fault_t vmf_insert_page_mkwrite(struct vm_fault *vmf, struct page *page,
 	return VM_FAULT_NOPAGE;
 }
 EXPORT_SYMBOL_GPL(vmf_insert_page_mkwrite);
+
+vm_fault_t vmf_insert_mixed(struct vm_area_struct *vma, unsigned long addr,
+			    unsigned long pfn)
+{
+	return __vm_insert_mixed(vma, addr, pfn, vma->vm_page_prot);
+}
+EXPORT_SYMBOL(vmf_insert_mixed);
+
+/**
+ * vmf_insert_mixed_prot - insert a mixed PFN with a per-entry protection
+ * @vma: user VMA
+ * @addr: target user address
+ * @pfn: source PFN
+ * @pgprot: protection for this entry, without changing anonymous COW protection
+ *
+ * Like vmf_insert_mixed(), but allows a device PFN to use different memory
+ * attributes from the anonymous pages created by COW in the same VMA.
+ * The caller must preserve the VMA's access permissions.
+ *
+ * Return: vm_fault_t value.
+ */
+vm_fault_t vmf_insert_mixed_prot(struct vm_area_struct *vma, unsigned long addr,
+				 unsigned long pfn, pgprot_t pgprot)
+{
+	return __vm_insert_mixed(vma, addr, pfn, pgprot);
+}
+EXPORT_SYMBOL_GPL(vmf_insert_mixed_prot);
 
 /*
  * maps a range of physical memory into the requested pages. the old

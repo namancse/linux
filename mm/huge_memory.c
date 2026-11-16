@@ -1697,21 +1697,21 @@ out_unlock:
 }
 
 /**
- * vmf_insert_pfn_pmd - insert a pmd size pfn
+ * vmf_insert_pfn_pmd_prot - insert a PMD PFN with a per-entry protection
  * @vmf: Structure describing the fault
  * @pfn: pfn to insert
+ * @pgprot: entry protection, preserving the VMA's access permissions
  * @write: whether it's a write fault
  *
  * Insert a pmd size pfn. See vmf_insert_pfn() for additional info.
  *
  * Return: vm_fault_t value.
  */
-vm_fault_t vmf_insert_pfn_pmd(struct vm_fault *vmf, unsigned long pfn,
-			      bool write)
+vm_fault_t vmf_insert_pfn_pmd_prot(struct vm_fault *vmf, unsigned long pfn,
+				   pgprot_t pgprot, bool write)
 {
 	unsigned long addr = vmf->address & PMD_MASK;
 	struct vm_area_struct *vma = vmf->vma;
-	pgprot_t pgprot = vma->vm_page_prot;
 	struct folio_or_pfn fop = {
 		.pfn = pfn,
 	};
@@ -1729,8 +1729,19 @@ vm_fault_t vmf_insert_pfn_pmd(struct vm_fault *vmf, unsigned long pfn,
 		return VM_FAULT_SIGBUS;
 
 	pfnmap_setup_cachemode_pfn(pfn, &pgprot);
+	if (pfn > ULONG_MAX - (HPAGE_PMD_NR - 1) ||
+	    !pfn_modify_allowed(pfn, pgprot) ||
+	    !pfn_modify_allowed(pfn + HPAGE_PMD_NR - 1, pgprot))
+		return VM_FAULT_SIGBUS;
 
 	return insert_pmd(vma, addr, vmf->pmd, fop, pgprot, write);
+}
+EXPORT_SYMBOL_GPL(vmf_insert_pfn_pmd_prot);
+
+vm_fault_t vmf_insert_pfn_pmd(struct vm_fault *vmf, unsigned long pfn,
+			      bool write)
+{
+	return vmf_insert_pfn_pmd_prot(vmf, pfn, vmf->vma->vm_page_prot, write);
 }
 EXPORT_SYMBOL_GPL(vmf_insert_pfn_pmd);
 
@@ -1812,21 +1823,21 @@ out_unlock:
 }
 
 /**
- * vmf_insert_pfn_pud - insert a pud size pfn
+ * vmf_insert_pfn_pud_prot - insert a PUD PFN with a per-entry protection
  * @vmf: Structure describing the fault
  * @pfn: pfn to insert
+ * @pgprot: entry protection, preserving the VMA's access permissions
  * @write: whether it's a write fault
  *
  * Insert a pud size pfn. See vmf_insert_pfn() for additional info.
  *
  * Return: vm_fault_t value.
  */
-vm_fault_t vmf_insert_pfn_pud(struct vm_fault *vmf, unsigned long pfn,
-			      bool write)
+vm_fault_t vmf_insert_pfn_pud_prot(struct vm_fault *vmf, unsigned long pfn,
+				   pgprot_t pgprot, bool write)
 {
 	unsigned long addr = vmf->address & PUD_MASK;
 	struct vm_area_struct *vma = vmf->vma;
-	pgprot_t pgprot = vma->vm_page_prot;
 	struct folio_or_pfn fop = {
 		.pfn = pfn,
 	};
@@ -1841,8 +1852,19 @@ vm_fault_t vmf_insert_pfn_pud(struct vm_fault *vmf, unsigned long pfn,
 	VM_WARN_ON_ONCE(vma_test(vma, VMA_PFNMAP_BIT) && vma_is_cow_mapping(vma));
 
 	pfnmap_setup_cachemode_pfn(pfn, &pgprot);
+	if (pfn > ULONG_MAX - (HPAGE_PUD_NR - 1) ||
+	    !pfn_modify_allowed(pfn, pgprot) ||
+	    !pfn_modify_allowed(pfn + HPAGE_PUD_NR - 1, pgprot))
+		return VM_FAULT_SIGBUS;
 
 	return insert_pud(vma, addr, vmf->pud, fop, pgprot, write);
+}
+EXPORT_SYMBOL_GPL(vmf_insert_pfn_pud_prot);
+
+vm_fault_t vmf_insert_pfn_pud(struct vm_fault *vmf, unsigned long pfn,
+			      bool write)
+{
+	return vmf_insert_pfn_pud_prot(vmf, pfn, vmf->vma->vm_page_prot, write);
 }
 EXPORT_SYMBOL_GPL(vmf_insert_pfn_pud);
 
