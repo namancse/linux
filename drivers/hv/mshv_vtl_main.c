@@ -14,6 +14,7 @@
 #include <linux/anon_inodes.h>
 #include <linux/cpuhotplug.h>
 #include <linux/count_zeros.h>
+#include <linux/memory_hotplug.h>
 #include <linux/entry-virt.h>
 #include <linux/eventfd.h>
 #include <linux/poll.h>
@@ -47,6 +48,8 @@ MODULE_DESCRIPTION("Microsoft Hyper-V VTL Driver");
 #define VTL2_VMBUS_SINT_INDEX	7
 
 static struct device *mem_dev;
+static DEFINE_MUTEX(mshv_vtl_memory_lock);
+static const u8 mshv_vtl_memory_owner;
 
 static struct tasklet_struct msg_dpc;
 static wait_queue_head_t fd_wait_queue;
@@ -381,57 +384,116 @@ static int vtl_set_vp_register(struct hv_register_assoc *reg)
 					1, input_vtl_normal, reg);
 }
 
-static int mshv_vtl_ioctl_add_vtl0_mem(struct mshv_vtl *vtl, void __user *arg)
+static int mshv_vtl_memory_registered(unsigned long start, unsigned long end,
+				      bool decrypted)
 {
-	struct mshv_vtl_ram_disposition vtl0_mem;
+	struct dev_pagemap *pgmap;
+	unsigned long cursor = start;
+	int ret;
+
+	lockdep_assert_held(&mshv_vtl_memory_lock);
+	while (cursor < end) {
+		pgmap = get_dev_pagemap(cursor);
+		if (!pgmap)
+			return cursor == start ? -ENOENT : -EBUSY;
+		ret = -EBUSY;
+		/* Pairs with dev_pagemap_enable_gup() after registration. */
+		if (smp_load_acquire(&pgmap->gup_state) == PGMAP_GUP_LIVE &&
+		    pgmap->owner == &mshv_vtl_memory_owner &&
+		    !!(pgmap->flags & PGMAP_DECRYPTED) == decrypted) {
+			cursor = PHYS_PFN(pgmap->range.end) + 1;
+			ret = 0;
+		}
+		put_dev_pagemap(pgmap);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
+static int mshv_vtl_add_memory(unsigned long start, unsigned long end,
+			       bool decrypted)
+{
 	struct dev_pagemap *pgmap;
 	void *addr;
+	int ret;
 
-	if (copy_from_user(&vtl0_mem, arg, sizeof(vtl0_mem)))
-		return -EFAULT;
-	if (vtl0_mem.last_pfn <= vtl0_mem.start_pfn) {
-		dev_err(vtl->module_dev, "range start pfn (%llx) > end pfn (%llx)\n",
-			vtl0_mem.start_pfn, vtl0_mem.last_pfn);
-		return -EFAULT;
-	}
+	lockdep_assert_held(&mshv_vtl_memory_lock);
+	ret = mshv_vtl_memory_registered(start, end, decrypted);
+	if (ret != -ENOENT)
+		return ret;
 
-	pgmap = kzalloc_obj(*pgmap);
+	pgmap = devm_kzalloc(mem_dev, sizeof(*pgmap), GFP_KERNEL);
 	if (!pgmap)
 		return -ENOMEM;
 
-	/*
-	 * vtl0_mem.last_pfn is excluded in the pagemap range for VTL0 as per design.
-	 * last_pfn is not reserved or wasted, and reflects 'start_pfn + size' of pagemap range.
-	 */
-	pgmap->ranges[0].start = PFN_PHYS(vtl0_mem.start_pfn);
-	pgmap->ranges[0].end = PFN_PHYS(vtl0_mem.last_pfn) - 1;
+	pgmap->range.start = PFN_PHYS(start);
+	pgmap->range.end = PFN_PHYS(end) - 1;
 	pgmap->nr_range = 1;
 	pgmap->type = MEMORY_DEVICE_GENERIC;
-
-	/*
-	 * Determine the highest page order that can be used for the given memory range.
-	 * This works best when the range is aligned; i.e. both the start and the length.
-	 * Clamp to MAX_FOLIO_ORDER to avoid a WARN in memremap_pages() when the range
-	 * alignment exceeds the maximum supported folio order for this kernel config.
-	 */
-	pgmap->vmemmap_shift = min(count_trailing_zeros(vtl0_mem.start_pfn | vtl0_mem.last_pfn),
+	pgmap->flags = PGMAP_FOLIO_LIFETIME;
+	pgmap->owner = (void *)&mshv_vtl_memory_owner;
+	if (decrypted)
+		pgmap->flags |= PGMAP_DECRYPTED;
+	pgmap->vmemmap_shift = min(count_trailing_zeros(start | end),
 				   MAX_FOLIO_ORDER);
-	dev_dbg(vtl->module_dev,
-		"Add VTL0 memory: start: 0x%llx, end_pfn: 0x%llx, page order: %lu\n",
-		vtl0_mem.start_pfn, vtl0_mem.last_pfn, pgmap->vmemmap_shift);
 
+	if (!devm_request_mem_region(mem_dev, pgmap->range.start,
+				     range_len(&pgmap->range), "mshv_vtl")) {
+		ret = -EBUSY;
+		goto free_pgmap;
+	}
 	addr = devm_memremap_pages(mem_dev, pgmap);
 	if (IS_ERR(addr)) {
-		dev_err(vtl->module_dev, "devm_memremap_pages error: %ld\n", PTR_ERR(addr));
-		kfree(pgmap);
-		return PTR_ERR(addr);
+		ret = PTR_ERR(addr);
+		goto release_region;
 	}
+	ret = dev_pagemap_enable_gup(pgmap);
+	if (!ret)
+		return 0;
+	devm_memunmap_pages(mem_dev, pgmap);
+release_region:
+	devm_release_mem_region(mem_dev, pgmap->range.start,
+				range_len(&pgmap->range));
+free_pgmap:
+	devm_kfree(mem_dev, pgmap);
+	return ret;
+}
 
-	/* Don't free pgmap, since it has to stick around until the memory
-	 * is unmapped, which will never happen as there is no scenario
-	 * where VTL0 can be released/shutdown without bringing down VTL2.
-	 */
-	return 0;
+static int mshv_vtl_ioctl_add_vtl0_mem(struct mshv_vtl *vtl, void __user *arg)
+{
+	struct mshv_vtl_ram_disposition input;
+	unsigned long start, end;
+	bool decrypted;
+	int ret;
+
+	if (!capable(CAP_SYS_ADMIN))
+		return -EPERM;
+	if (copy_from_user(&input, arg, sizeof(input)))
+		return -EFAULT;
+	decrypted = input.start_pfn & MSHV_VTL_SHARED_PFN;
+	if (!decrypted && (input.last_pfn & MSHV_VTL_SHARED_PFN))
+		goto invalid;
+	start = input.start_pfn & ~MSHV_VTL_SHARED_PFN;
+	end = input.last_pfn & ~MSHV_VTL_SHARED_PFN;
+	if (end <= start ||
+	    ((end - 1) & ~PHYS_PFN(PHYSICAL_PAGE_MASK)) ||
+	    !IS_ALIGNED(PFN_PHYS(start), memremap_compat_align()) ||
+	    !IS_ALIGNED(PFN_PHYS(end), memremap_compat_align()) ||
+	    !mhp_range_allowed(PFN_PHYS(start), PFN_PHYS(end - start), true))
+		goto invalid;
+
+	mutex_lock(&mshv_vtl_memory_lock);
+	ret = mshv_vtl_add_memory(start, end, decrypted);
+	mutex_unlock(&mshv_vtl_memory_lock);
+	if (ret)
+		dev_err(vtl->module_dev, "VTL0 registration [%lx, %lx) failed: %d\n",
+			start, end, ret);
+	return ret;
+invalid:
+	dev_err(vtl->module_dev, "Invalid VTL0 memory PFNs [%llx, %llx)\n",
+		input.start_pfn, input.last_pfn);
+	return -EINVAL;
 }
 
 static void mshv_vtl_cancel(int cpu)
@@ -1285,28 +1347,39 @@ static bool can_fault(struct vm_fault *vmf, unsigned long size, unsigned long *p
 		end <= vmf->vma->vm_end;
 
 	if (is_valid)
-		*pfn = vmf->pgoff & ~(mask >> PAGE_SHIFT);
+		*pfn = (vmf->pgoff & ~MSHV_VTL_SHARED_PFN) &
+			~(mask >> PAGE_SHIFT);
 
 	return is_valid;
 }
 
 static vm_fault_t mshv_vtl_low_huge_fault(struct vm_fault *vmf, unsigned int order)
 {
-	unsigned long pfn = vmf->pgoff;
+	unsigned long pfn = vmf->pgoff & ~MSHV_VTL_SHARED_PFN;
+	pgprot_t prot = vmf->vma->vm_page_prot;
 	vm_fault_t ret = VM_FAULT_FALLBACK;
+
+	if (pfn & ~PHYS_PFN(PHYSICAL_PAGE_MASK))
+		return VM_FAULT_SIGBUS;
+	if (vmf->pgoff & MSHV_VTL_SHARED_PFN)
+		prot = pgprot_decrypted(prot);
+	if (order && !vma_test(vmf->vma, VMA_SHARED_BIT))
+		return VM_FAULT_FALLBACK;
 
 	switch (order) {
 	case 0:
-		return vmf_insert_mixed(vmf->vma, vmf->address, pfn);
+		return vmf_insert_mixed_prot(vmf->vma, vmf->address, pfn, prot);
 
 	case PMD_ORDER:
 		if (can_fault(vmf, PMD_SIZE, &pfn))
-			ret = vmf_insert_pfn_pmd(vmf, pfn, vmf->flags & FAULT_FLAG_WRITE);
+			ret = vmf_insert_pfn_pmd_prot(vmf, pfn, prot,
+						      vmf->flags & FAULT_FLAG_WRITE);
 		return ret;
 
 	case PUD_ORDER:
 		if (can_fault(vmf, PUD_SIZE, &pfn))
-			ret = vmf_insert_pfn_pud(vmf, pfn, vmf->flags & FAULT_FLAG_WRITE);
+			ret = vmf_insert_pfn_pud_prot(vmf, pfn, prot,
+						      vmf->flags & FAULT_FLAG_WRITE);
 		return ret;
 
 	default:
@@ -1320,12 +1393,22 @@ static vm_fault_t mshv_vtl_low_fault(struct vm_fault *vmf)
 }
 
 static const struct vm_operations_struct mshv_vtl_low_vm_ops = {
+	.gup_pfn_owner = &mshv_vtl_memory_owner,
 	.fault = mshv_vtl_low_fault,
 	.huge_fault = mshv_vtl_low_huge_fault,
 };
 
 static int mshv_vtl_low_mmap(struct file *filp, struct vm_area_struct *vma)
 {
+	unsigned long start = vma->vm_pgoff;
+	unsigned long last = start + vma_pages(vma) - 1;
+
+	if (last < start ||
+	    ((start ^ last) & MSHV_VTL_SHARED_PFN) ||
+	    ((last & ~MSHV_VTL_SHARED_PFN) & ~PHYS_PFN(PHYSICAL_PAGE_MASK))) {
+		pr_err("mshv_vtl: invalid low-memory mapping offset\n");
+		return -EINVAL;
+	}
 	vma->vm_ops = &mshv_vtl_low_vm_ops;
 	vm_flags_set(vma, VM_HUGEPAGE | VM_MIXEDMAP);
 

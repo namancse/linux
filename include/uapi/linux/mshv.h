@@ -355,6 +355,9 @@ struct mshv_vtl_sint_post_msg {
 	__u64 payload_ptr; /* pointer to message payload (bytes) */
 };
 
+/* Bit 63 of the byte mmap offset, or bit 51 of start_pfn, selects shared memory. */
+#define MSHV_VTL_SHARED_PFN	(1ULL << 51)
+
 struct mshv_vtl_ram_disposition {
 	__u64 start_pfn;
 	__u64 last_pfn; /* last_pfn is excluded from the range [start_pfn, last_pfn) */
