@@ -716,6 +716,74 @@ static inline bool gup_must_unshare(struct vm_area_struct *vma,
 	return gup_pages_not_requiring_unshare(vma, flags, folio, page, 1) != 1;
 }
 
+static struct page *follow_registered_pfn(struct vm_area_struct *vma,
+					  unsigned long pfn, unsigned int flags,
+					  unsigned long *page_mask, pgprot_t prot)
+{
+	struct dev_pagemap *pgmap;
+	struct folio *folio;
+	struct page *page;
+	pgprot_t expected;
+	int ret;
+
+	if (!IS_ENABLED(CONFIG_X86_64) ||
+	    !vma_test_all(vma, VMA_SHARED_BIT, VMA_MIXEDMAP_BIT) ||
+	    !vma->vm_ops || !vma->vm_ops->gup_pfn_owner ||
+	    !(flags & (FOLL_GET | FOLL_PIN)))
+		return ERR_PTR(-EEXIST);
+	if (flags & FOLL_DUMP)
+		return ERR_PTR(-EFAULT);
+
+	pgmap = get_dev_pagemap(pfn);
+	if (!pgmap)
+		return ERR_PTR(-EEXIST);
+	/* Pairs with publication after all fallible registration setup. */
+	if (smp_load_acquire(&pgmap->gup_state) != PGMAP_GUP_LIVE ||
+	    !(pgmap->flags & PGMAP_FOLIO_LIFETIME) ||
+	    pgmap->type != MEMORY_DEVICE_GENERIC ||
+	    pgmap->owner != vma->vm_ops->gup_pfn_owner ||
+	    !pgmap_pfn_valid(pgmap, pfn)) {
+		put_dev_pagemap(pgmap);
+		return ERR_PTR(-EEXIST);
+	}
+	expected = pgmap->flags & PGMAP_DECRYPTED ?
+		pgprot_decrypted(prot) : pgprot_encrypted(prot);
+	if (pgprot_val(expected) != pgprot_val(prot)) {
+		put_dev_pagemap(pgmap);
+		return ERR_PTR(-EFAULT);
+	}
+
+	/*
+	 * A held pgmap reference protects metadata, not a nonzero folio count.
+	 * Retirement may already have released the registration reference.
+	 * Never resurrect a zero-count folio.
+	 */
+	page = pfn_to_page(pfn);
+	folio = try_get_folio(page, 1);
+	put_dev_pagemap(pgmap);
+	if (!folio)
+		return ERR_PTR(-ENOMEM);
+	ret = try_grab_folio(folio, 1, flags);
+	folio_put(folio);
+	if (ret)
+		return ERR_PTR(ret);
+	if (flags & FOLL_PIN) {
+		ret = arch_make_folio_accessible(folio);
+		if (ret) {
+			unpin_user_page(page);
+			return ERR_PTR(ret);
+		}
+	}
+	/* A huge PFN entry may cover multiple independently referenced folios. */
+	*page_mask = min(*page_mask, folio_nr_pages(folio) - 1);
+	if (flags & FOLL_TOUCH) {
+		if (flags & FOLL_WRITE)
+			folio_mark_dirty(folio);
+		folio_mark_accessed(folio);
+	}
+	return page;
+}
+
 #ifdef CONFIG_PGTABLE_HAS_HUGE_LEAVES
 /* FOLL_FORCE can write to even unwritable PUDs in COW mappings. */
 static inline bool can_follow_write_pud(pud_t pud, struct page *page,
@@ -741,6 +809,15 @@ static struct page *follow_huge_pud(struct vm_area_struct *vma,
 	int ret;
 
 	assert_spin_locked(pud_lockptr(mm, pudp));
+
+	if (pud_special(pud)) {
+		if ((flags & FOLL_WRITE) && !pud_write(pud))
+			return NULL;
+		*page_mask = HPAGE_PUD_NR - 1;
+		pfn += (addr & ~PUD_MASK) >> PAGE_SHIFT;
+		return follow_registered_pfn(vma, pfn, flags, page_mask,
+					     pud_pgprot(pud));
+	}
 
 	if ((flags & FOLL_WRITE) &&
 	    !can_follow_write_pud(pud, pfn_to_page(pfn), vma, flags))
@@ -792,6 +869,22 @@ static struct page *follow_huge_pmd(struct vm_area_struct *vma,
 	int ret;
 
 	assert_spin_locked(pmd_lockptr(mm, pmd));
+
+	if (pmd_special(pmdval) && !is_huge_zero_pmd(pmdval)) {
+		unsigned long pfn = pmd_pfn(pmdval);
+
+		if ((flags & FOLL_WRITE) &&
+		    (!pmd_write(pmdval) || pmd_needs_soft_dirty_wp(vma, pmdval) ||
+		     userfaultfd_huge_pmd_wp(vma, pmdval)))
+			return NULL;
+		if (pmd_protnone(pmdval) &&
+		    !gup_can_follow_protnone(vma, flags))
+			return NULL;
+		*page_mask = HPAGE_PMD_NR - 1;
+		pfn += (addr & ~PMD_MASK) >> PAGE_SHIFT;
+		return follow_registered_pfn(vma, pfn, flags, page_mask,
+					     pmd_pgprot(pmdval));
+	}
 
 	page = pmd_page(pmdval);
 	folio = page_folio(page);
@@ -924,8 +1017,11 @@ static struct page *follow_page_pte(struct vm_area_struct *vma,
 		if (is_zero_pfn(pte_pfn(pte))) {
 			page = pte_page(pte);
 		} else {
-			ret = follow_pfn_pte(vma, address, ptep, flags);
-			page = ERR_PTR(ret);
+			unsigned long page_mask = 0;
+
+			follow_pfn_pte(vma, address, ptep, flags);
+			page = follow_registered_pfn(vma, pte_pfn(pte), flags,
+						     &page_mask, pte_pgprot(pte));
 			goto out;
 		}
 	}

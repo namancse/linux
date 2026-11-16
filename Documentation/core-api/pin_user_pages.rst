@@ -112,6 +112,21 @@ geometry is immutable for the registration lifetime; these pages must not
 be split, migrated, recycled or reinitialized by the owner. Other pgmap
 types and generic device users that do not opt in retain existing behavior.
 
+On x86-64, a driver may set ``vm_operations_struct::gup_pfn_owner`` to the
+registration owner token to authorize slow GUP of shared ``VM_MIXEDMAP``
+special entries. Both this VMA opt-in and a live, published registration
+are required. The driver must install entries only for memory it is
+authorized to expose, with attributes matching the registered direct map.
+Private special entries and core dumps are not supported by this path.
+Ordinary anonymous COW pages continue to use normal GUP.
+
+GUP takes a temporary nonzero folio reference while holding the pgmap
+lookup reference, then obtains the normal GET or PIN reference. This
+allows retirement to race acquisition without resurrecting dead folios.
+Batching is bounded by the actual folio as well as the page-table entry.
+Special CPU entries remain unchanged by registration and pinning, and
+fast GUP rejects them before falling back to the authorized slow walk.
+
 Tracking dma-pinned pages
 =========================
 

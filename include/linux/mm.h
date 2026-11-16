@@ -783,6 +783,12 @@ struct vm_uffd_ops;
  * to the functions called when a no-page or a wp-page exception occurs.
  */
 struct vm_operations_struct {
+	/*
+	 * Opt shared mixed PFN mappings into slow GUP of lifetime-managed
+	 * generic device memory with this pgmap owner. No page-table mapping
+	 * reference is implied. The owner token must outlive the VMA.
+	 */
+	const void *gup_pfn_owner;
 	/**
 	 * @open: Called when a VMA is remapped, split or forked. Not called
 	 * upon first mapping a VMA.
