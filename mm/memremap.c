@@ -137,10 +137,19 @@ static void pageunmap_range(struct dev_pagemap *pgmap, int range_id)
 
 void memunmap_pages(struct dev_pagemap *pgmap)
 {
+	unsigned long pfn;
 	int i;
 
+	if (pgmap->flags & PGMAP_FOLIO_LIFETIME)
+		/* Stop new lookups before releasing the initial folio references. */
+		smp_store_release(&pgmap->gup_state, PGMAP_GUP_DYING);
 	percpu_ref_kill(&pgmap->ref);
-	if (pgmap->type != MEMORY_DEVICE_PRIVATE &&
+	if (pgmap->flags & PGMAP_FOLIO_LIFETIME) {
+		for (i = 0; i < pgmap->nr_range; i++)
+			for (pfn = pfn_first(pgmap, i); pfn < pfn_end(pgmap, i);
+			     pfn += pgmap_vmemmap_nr(pgmap))
+				folio_put(pfn_folio(pfn));
+	} else if (pgmap->type != MEMORY_DEVICE_PRIVATE &&
 	    pgmap->type != MEMORY_DEVICE_COHERENT)
 		for (i = 0; i < pgmap->nr_range; i++)
 			percpu_ref_put_many(&pgmap->ref, pfn_len(pgmap, i));
@@ -154,6 +163,29 @@ void memunmap_pages(struct dev_pagemap *pgmap)
 	WARN_ONCE(pgmap->altmap.alloc, "failed to free all reserved pages\n");
 }
 EXPORT_SYMBOL_GPL(memunmap_pages);
+
+/**
+ * dev_pagemap_enable_gup - publish fully initialized, lifetime-managed pages
+ * @pgmap: a successfully registered PGMAP_FOLIO_LIFETIME pgmap
+ *
+ * Call only after all fallible owner setup, including devres setup, succeeds.
+ * The owner must serialize publication against memunmap_pages(). Page metadata
+ * remains allocated until all GUP users release their ordinary references or
+ * pins. Publication alone does not authorize a VMA to expose these pages.
+ *
+ * Return: zero on success, -EINVAL for an incompatible or retired pgmap.
+ */
+int dev_pagemap_enable_gup(struct dev_pagemap *pgmap)
+{
+	if (WARN_ON_ONCE(!(pgmap->flags & PGMAP_FOLIO_LIFETIME)))
+		return -EINVAL;
+	/* Pairs with the acquire load before GUP accesses any page metadata. */
+	if (WARN_ON_ONCE(cmpxchg_release(&pgmap->gup_state, PGMAP_GUP_DISABLED,
+					 PGMAP_GUP_LIVE) != PGMAP_GUP_DISABLED))
+		return -EINVAL;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(dev_pagemap_enable_gup);
 
 static void devm_memremap_pages_release(void *data)
 {
@@ -282,6 +314,13 @@ void *memremap_pages(struct dev_pagemap *pgmap, int nid)
 	};
 	const int nr_range = pgmap->nr_range;
 	int error, i;
+
+	if (pgmap->flags & PGMAP_FOLIO_LIFETIME) {
+		if (WARN_ON_ONCE(pgmap->type != MEMORY_DEVICE_GENERIC ||
+				 pgmap_altmap(pgmap) || !pgmap->owner))
+			return ERR_PTR(-EINVAL);
+		WRITE_ONCE(pgmap->gup_state, PGMAP_GUP_DISABLED);
+	}
 
 	if (WARN_ONCE(!nr_range, "nr_range must be specified\n"))
 		return ERR_PTR(-EINVAL);
@@ -482,6 +521,10 @@ void free_zone_device_folio(struct folio *folio)
 		break;
 
 	case MEMORY_DEVICE_GENERIC:
+		if (pgmap->flags & PGMAP_FOLIO_LIFETIME) {
+			put_dev_pagemap(pgmap);
+			break;
+		}
 		/*
 		 * Reset the refcount to 1 to prepare for handing out the page
 		 * again.

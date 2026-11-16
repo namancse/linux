@@ -109,6 +109,18 @@ struct dev_pagemap_ops {
 };
 
 #define PGMAP_ALTMAP_VALID	(1 << 0)
+/*
+ * The owner retains the initial folio references until memunmap_pages().
+ * Each folio retains its pgmap until the last reference or pin is dropped.
+ * Only generic device memory without an altmap is supported.
+ */
+#define PGMAP_FOLIO_LIFETIME	BIT(1)
+
+enum dev_pagemap_gup_state {
+	PGMAP_GUP_DISABLED,
+	PGMAP_GUP_LIVE,
+	PGMAP_GUP_DYING,
+};
 
 /**
  * struct dev_pagemap - metadata for ZONE_DEVICE mappings
@@ -117,6 +129,7 @@ struct dev_pagemap_ops {
  * @done: completion for @ref
  * @type: memory type: see MEMORY_* above in memremap.h
  * @flags: PGMAP_* flags to specify defailed behavior
+ * @gup_state: publication state for PGMAP_FOLIO_LIFETIME; managed by MM
  * @vmemmap_shift: structural definition of how the vmemmap page metadata
  *      is populated, specifically the metadata page order.
  *	A zero value (default) uses base pages as the vmemmap metadata
@@ -136,6 +149,7 @@ struct dev_pagemap {
 	struct completion done;
 	enum memory_type type;
 	unsigned int flags;
+	unsigned int gup_state;
 	unsigned long vmemmap_shift;
 	const struct dev_pagemap_ops *ops;
 	void *owner;
@@ -233,6 +247,7 @@ void devm_memunmap_pages(struct device *dev, struct dev_pagemap *pgmap);
 struct dev_pagemap *get_dev_pagemap(unsigned long pfn);
 bool pfn_has_dev_pagemap(unsigned long pfn);
 bool pgmap_pfn_valid(struct dev_pagemap *pgmap, unsigned long pfn);
+int dev_pagemap_enable_gup(struct dev_pagemap *pgmap);
 
 unsigned long memremap_compat_align(void);
 

@@ -86,6 +86,32 @@ of each page by +1.::
  get_user_pages_fast      FOLL_GET is sometimes set internally by this function.
  get_user_pages_remote    FOLL_GET is sometimes set internally by this function.
 
+Lifetime-managed generic device memory
+======================================
+
+``PGMAP_FOLIO_LIFETIME`` opts generic device memory into a balanced metadata
+lifetime. The owner retains the initial reference on each initialized folio
+until ``memunmap_pages()``. Each folio retains one pgmap reference until its
+final reference or DMA pin is released. Unlike ordinary generic device pages,
+these folios are not recycled with a reference count of one.
+
+After all fallible setup (including devres setup) has succeeded, the owner
+may call ``dev_pagemap_enable_gup()``. Publication and teardown must be
+serialized by the owner. Registry reservations are visible before memmap
+initialization, so consumers must check publication before touching pages.
+Publication does not itself authorize arbitrary VMAs to expose the memory.
+
+``memunmap_pages()`` revokes publication, kills new pgmap lookups, releases
+the initial folio references, and waits for existing page references and
+pins before removing the memmap. It can therefore block until a concurrent
+I/O operation completes. The owner must first stop new operations and must
+not hold a lock required by an outstanding user to release its references.
+
+Only generic device memory with an owner and no altmap is supported. Folio
+geometry is immutable for the registration lifetime; these pages must not
+be split, migrated, recycled or reinitialized by the owner. Other pgmap
+types and generic device users that do not opt in retain existing behavior.
+
 Tracking dma-pinned pages
 =========================
 
