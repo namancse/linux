@@ -111,6 +111,8 @@ Only generic device memory with an owner and no altmap is supported. Folio
 geometry is immutable for the registration lifetime; these pages must not
 be split, migrated, recycled or reinitialized by the owner. Other pgmap
 types and generic device users that do not opt in retain existing behavior.
+Each registered range must consist of complete, aligned folios so the
+registration references and pgmap lifetime references have identical units.
 
 On x86-64, a driver may set ``vm_operations_struct::gup_pfn_owner`` to the
 registration owner token to authorize slow GUP of shared ``VM_MIXEDMAP``
@@ -126,6 +128,61 @@ allows retirement to race acquisition without resurrecting dead folios.
 Batching is bounded by the actual folio as well as the page-table entry.
 Special CPU entries remain unchanged by registration and pinning, and
 fast GUP rejects them before falling back to the authorized slow walk.
+
+Testing lifetime-managed special mappings
+-----------------------------------------
+
+``CONFIG_GUP_SPECIAL_KUNIT_TEST`` is an opt-in x86-64 test suite using real
+generic device registrations in reserved guest RAM. In a disposable QEMU
+guest with 4 GiB RAM and two CPUs, boot with::
+
+  memmap=1028M$1022M gup_special.test_start=0x40000000
+  kunit.filter_glob=gup-special* kunit_shutdown=reboot
+
+Quote the kernel command line so the shell does not expand ``$``. The tests
+require the entire mapping window plus overlap-test guards to be marked
+reserved in E820. They skip without that reservation. Do not run these tests
+on actual MMIO or production reserved memory.
+
+The suite checks PTE/PMD/PUD mappings, including PMD entries within a 1 GiB
+folio, folio-bounded GET/PIN accounting,
+long-term pins, owner mismatch, unpublished-registration rollback, pgmap
+reuse, rejection of a verified missing memmap, and interior overlap.
+Publication is withheld until a concurrent GUP walk has observed the
+unpublished registration. This tests the publication boundary, not a
+deterministically paused arch_add_memory() operation.
+
+Separate retirement tests hold ordinary references and DMA pins while
+another thread calls memunmap_pages(). They verify that new GUP requests
+fail, metadata survives userspace unmap, and teardown completes only after
+the final reference is released. The fast-path test explicitly checks
+fast-only rejection before checking successful pinning with fallback.
+
+These are MM tests, not OpenHCL boot, servicing, DMA-device or confidential
+guest attribute tests. Those require target validation.
+
+mshv VTL0 registrations
+-----------------------
+
+The mshv driver keeps the existing privileged, caller-supplied physical-range
+ABI. Successful registration reserves the iomem interval against competing
+owners; that reservation does not attest that Hyper-V assigned the interval
+as VTL0 RAM. Userspace must supply the partition's valid lower-VTL ranges.
+No new unprivileged physical-memory registration interface is provided.
+
+The shared-memory selector is bit 63 of the byte mmap offset (bit 51 of
+the start PFN in the registration ioctl). This selects decrypted attributes;
+it is separate from physical aliases such as VTOM and from device IOVAs.
+Already-covered registrations with the same owner and attributes succeed;
+conflicting or partially overlapping requests fail rather than replacing
+live metadata. Registrations survive userspace exit and are retired through
+the memory device's devres teardown, which can wait for outstanding pins.
+
+CPU mappings remain raw PFNs before and after registration, including after
+a failed registration. GUP fails on unpublished or missing registrations
+without dereferencing their pages. Private huge faults use the base-page
+COW path; shared OpenVMM mappings retain huge entries and existing vmemmap
+order selection. No page-table invalidation is required on registration.
 
 Tracking dma-pinned pages
 =========================

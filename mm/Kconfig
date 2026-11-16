@@ -1287,6 +1287,15 @@ config PERCPU_STATS
 	  information includes global and per chunk statistics, which can
 	  be used to help understand percpu memory usage.
 
+config GUP_SPECIAL_KUNIT_TEST
+	bool "KUnit tests for lifetime-managed special PFN mappings"
+	depends on KUNIT=y && X86_64 && TRANSPARENT_HUGEPAGE && ZONE_DEVICE
+	help
+	  Exercise real generic pgmap registrations and GUP over special PTE,
+	  PMD and PUD entries. Requires a disposable QEMU guest with reserved
+	  memory and gup_special.test_start; see pin_user_pages.rst.
+	  Leave disabled on production systems and never use real device MMIO.
+
 config GUP_TEST
 	bool "Enable infrastructure for get_user_pages()-related unit tests and benchmarks"
 	depends on DEBUG_FS

@@ -1888,6 +1888,14 @@ Kernel parameters
 	gpio-mockup.gpio_mockup_named_lines
 			[HW] Let the driver know GPIO lines should be named.
 
+	gup_special.test_start=
+			[X86-64,KUNIT] Physical base of the disposable memory
+			window used by CONFIG_GUP_SPECIAL_KUNIT_TEST. Requires
+			a 1 GiB aligned base and a reserved E820 interval from
+			2 MiB below the base to 1 GiB + 2 MiB above it.
+			Only for disposable test guests; never use device MMIO.
+			See Documentation/core-api/pin_user_pages.rst.
+
 	gpt		[EFI] Forces disk with valid GPT signature but
 			invalid Protective MBR to be treated as GPT. If the
 			primary GPT is corrupted, it enables the backup/alternate
