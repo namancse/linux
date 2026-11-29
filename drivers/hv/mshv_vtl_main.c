@@ -202,6 +202,32 @@ struct mshv_vtl_per_cpu {
 #endif
 };
 
+#if defined(CONFIG_X86_64) && defined(CONFIG_SEV_GUEST)
+/* Test-only accounting for SNP run ioctls that do not return promptly. */
+struct mshv_snp_run_diag {
+	ktime_t start;
+	ktime_t stimer_start;
+	ktime_t stimer_fired;
+	u64 iters;
+	u64 entries;
+	u64 halts;
+	u64 exits_intr;
+	u64 exits_hlt;
+	u64 exits_other;
+	u32 last_exit;
+	unsigned int hvs;
+	unsigned int loc;
+	unsigned int res;
+	unsigned int cb;
+};
+static DEFINE_PER_CPU(struct mshv_snp_run_diag, mshv_snp_run_diag);
+
+static s64 mshv_snp_diag_ms(ktime_t start, ktime_t t)
+{
+	return t ? ktime_ms_delta(t, start) : -1;
+}
+#endif
+
 /* SYNIC_OVERLAY_PAGE_MSR - internal, identical to hv_synic_simp */
 union hv_synic_overlay_page_msr {
 	u64 as_uint64;
@@ -1072,6 +1098,7 @@ static enum hrtimer_restart mshv_snp_stimer0_timer_fn(struct hrtimer *timer)
 	if (run) {
 		struct task_struct *thread;
 
+		this_cpu_write(mshv_snp_run_diag.stimer_fired, ktime_get());
 		/* Wake userspace to handle timer delivery. */
 		atomic_or(MSHV_VTL_SNP_STIMER0_EXPIRED,
 			  (atomic_t *)&run->snp_context.stimer0_flags);
@@ -2148,6 +2175,7 @@ static void mshv_vtl_switch_to_vtl0_irqoff(void)
 	} if (hv_isolation_type_snp()) {
 #if defined(CONFIG_SEV_GUEST)
 		if (unlikely(flags & MSHV_VTL_RUN_FLAG_HALTED)) {
+			this_cpu_inc(mshv_snp_run_diag.halts);
 			native_safe_halt();
 		} else if (unlikely(x2apic_savic_irq_pending())) {
 			/*
@@ -2158,6 +2186,7 @@ static void mshv_vtl_switch_to_vtl0_irqoff(void)
 			 */
 			this_cpu_write(mshv_snp_vtl_return_skipped, true);
 		} else {
+			this_cpu_inc(mshv_snp_run_diag.entries);
 			this_cpu_write(mshv_vtl_lower_vtl_ran, true);
 			snp_mshv_vtl_return(target_vtl.use_target_vtl ? target_vtl.target_vtl : 0);
 			this_cpu_inc(num_vtl0_transitions);
@@ -2489,6 +2518,8 @@ static bool mshv_snp_try_handle_stimer0_count(struct mshv_vtl_run *run,
 		ns = delta > KTIME_MAX / 100 ? KTIME_MAX : delta * 100;
 		hrtimer_start(&per_cpu->snp_stimer0_timer, ns_to_ktime(ns),
 			      HRTIMER_MODE_REL_PINNED);
+		this_cpu_write(mshv_snp_run_diag.stimer_start, ktime_get());
+		this_cpu_write(mshv_snp_run_diag.stimer_fired, 0);
 	}
 
 	mshv_snp_write_vmsa_reg(
@@ -2566,6 +2597,15 @@ static bool mshv_snp_try_handle_exit(struct mshv_vtl_run *run, bool lower_vtl_ra
 		return true;
 	if (!intr_inject)
 		return false;
+
+	this_cpu_write(mshv_snp_run_diag.last_exit, (u32)vmsa->guest_exit_code);
+	if (vmsa->guest_exit_code == SVM_EXIT_INTR)
+		this_cpu_inc(mshv_snp_run_diag.exits_intr);
+	else if (vmsa->guest_exit_code == SVM_EXIT_HLT ||
+		 vmsa->guest_exit_code == SVM_EXIT_IDLE_HLT)
+		this_cpu_inc(mshv_snp_run_diag.exits_hlt);
+	else
+		this_cpu_inc(mshv_snp_run_diag.exits_other);
 
 	switch (vmsa->guest_exit_code) {
 	case SVM_EXIT_AVIC_INCOMPLETE_IPI:
@@ -2753,8 +2793,24 @@ static int mshv_vtl_ioctl_return_to_lower_vtl(void)
 	mode = READ_ONCE(mshv_vtl_this_run()->enter_mode);
 	enter = enter_mode(mode);
 	reenter = reenter_mode(mode);
+#ifdef CONFIG_SEV_GUEST
+	if (hv_isolation_type_snp()) {
+		struct mshv_snp_run_diag *d = this_cpu_ptr(&mshv_snp_run_diag);
+
+		d->start = ktime_get();
+		d->iters = d->entries = d->halts = 0;
+		d->exits_intr = d->exits_hlt = d->exits_other = 0;
+		d->hvs = this_cpu_read(irq_stat.counts[IRQ_COUNT_HYPERV_STIMER0]);
+		d->loc = this_cpu_read(irq_stat.counts[IRQ_COUNT_APIC_TIMER]);
+		d->res = this_cpu_read(irq_stat.counts[IRQ_COUNT_RESCHEDULE]);
+		d->cb = this_cpu_read(irq_stat.counts[IRQ_COUNT_HYPERVISOR_CALLBACK]);
+	}
+#endif
 
 	for (;;) {
+#ifdef CONFIG_SEV_GUEST
+		this_cpu_inc(mshv_snp_run_diag.iters);
+#endif
 		unsigned long irq_flags;
 		struct hv_vp_assist_page *hvp;
 		int ret;
@@ -2872,8 +2928,27 @@ static int mshv_vtl_ioctl_return_to_lower_vtl(void)
 
 done:
 #ifdef CONFIG_SEV_GUEST
-	if (hv_isolation_type_snp())
-		mshv_snp_release_stimer0(mshv_vtl_this_run());
+	if (hv_isolation_type_snp()) {
+		struct mshv_snp_run_diag *d = this_cpu_ptr(&mshv_snp_run_diag);
+		struct mshv_vtl_run *run = mshv_vtl_this_run();
+		ktime_t now = ktime_get();
+
+		if (ktime_ms_delta(now, d->start) > 1000)
+			pr_warn("mshv_vtl: cpu%d long SNP run %lldms iters=%llu entries=%llu halts=%llu exits intr=%llu hlt=%llu other=%llu last_exit=%#x irqs hvs=%u loc=%u res=%u cb=%u stimer start=%lldms fired=%lldms cancel=%u flags=%#x offload=%#x stimer0_flags=%#x\n",
+				smp_processor_id(), ktime_ms_delta(now, d->start),
+				d->iters, d->entries, d->halts, d->exits_intr,
+				d->exits_hlt, d->exits_other, d->last_exit,
+				this_cpu_read(irq_stat.counts[IRQ_COUNT_HYPERV_STIMER0]) - d->hvs,
+				this_cpu_read(irq_stat.counts[IRQ_COUNT_APIC_TIMER]) - d->loc,
+				this_cpu_read(irq_stat.counts[IRQ_COUNT_RESCHEDULE]) - d->res,
+				this_cpu_read(irq_stat.counts[IRQ_COUNT_HYPERVISOR_CALLBACK]) - d->cb,
+				mshv_snp_diag_ms(d->start, d->stimer_start),
+				mshv_snp_diag_ms(d->start, d->stimer_fired),
+				READ_ONCE(run->cancel), READ_ONCE(run->flags),
+				READ_ONCE(run->offload_flags),
+				atomic_read((atomic_t *)&run->snp_context.stimer0_flags));
+		mshv_snp_release_stimer0(run);
+	}
 #endif
 
 	preempt_enable();
