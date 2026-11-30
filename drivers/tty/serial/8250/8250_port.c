@@ -3461,9 +3461,9 @@ static void __serial8250_console_write(struct uart_8250_port *up,
 		serial8250_console_byte_write(up, wctxt);
 }
 
-static unsigned int serial8250_console_setup_tx(struct uart_8250_port *up)
+static unsigned int serial8250_console_setup_tx(struct uart_8250_port *up,
+						struct uart_8250_em485 *em485)
 {
-	struct uart_8250_em485 *em485 = up->em485;
 	struct uart_port *port = &up->port;
 	unsigned int ier;
 
@@ -3526,7 +3526,7 @@ void serial8250_console_write(struct uart_8250_port *up,
 			      struct nbcon_write_context *wctxt,
 			      bool is_atomic)
 {
-	struct uart_8250_em485 *em485 = up->em485;
+	struct uart_8250_em485 *em485;
 	struct uart_port *port = &up->port;
 	unsigned int ier;
 	bool use_fifo;
@@ -3534,7 +3534,8 @@ void serial8250_console_write(struct uart_8250_port *up,
 	if (!nbcon_enter_unsafe(wctxt))
 		return;
 
-	ier = serial8250_console_setup_tx(up);
+	em485 = up->em485;
+	ier = serial8250_console_setup_tx(up, em485);
 	use_fifo = serial8250_console_use_fifo(up);
 
 	nbcon_exit_unsafe(wctxt);
@@ -3610,7 +3611,7 @@ void serial8250_console_write(struct uart_8250_port *up,
 void serial8250_console_write_legacy(struct uart_8250_port *up, const char *s,
 				     unsigned int count)
 {
-	struct uart_8250_em485 *em485 = up->em485;
+	struct uart_8250_em485 *em485;
 	struct uart_port *port = &up->port;
 	unsigned long flags;
 	unsigned int ier;
@@ -3623,7 +3624,9 @@ void serial8250_console_write_legacy(struct uart_8250_port *up, const char *s,
 	else
 		uart_port_lock_irqsave(port, &flags);
 
-	ier = serial8250_console_setup_tx(up);
+	/* Without the port lock, RS485 state may be freed concurrently. */
+	em485 = locked ? up->em485 : NULL;
+	ier = serial8250_console_setup_tx(up, em485);
 
 	if (likely(serial8250_console_use_fifo(up)))
 		__serial8250_console_fifo_write(up, NULL, s, count);
@@ -3646,9 +3649,11 @@ void serial8250_console_write_legacy(struct uart_8250_port *up, const char *s,
 	 *	on read.  However, modem control will not, we must
 	 *	call it if we have saved something in the saved flags
 	 *	while processing with interrupts off.
+	 *
+	 * Defer modem control because panic printing may run in NMI context.
 	 */
-	if (up->msr_saved_flags)
-		serial8250_modem_status(up);
+	if (up->msr_saved_flags && up->console_msr_work_allow)
+		irq_work_queue(&up->console_msr_work);
 
 	if (locked)
 		uart_port_unlock_irqrestore(port, flags);
@@ -3671,8 +3676,8 @@ static unsigned int probe_baud(struct uart_port *port)
 
 /*
  * irq_work handler to perform modem control during console output.
- * Only triggered via ->write_atomic() callback because it may be
- * in a scheduler or NMI context, unable to wake tasks.
+ * Atomic and legacy printing may run in a scheduler or NMI context,
+ * unable to wake tasks.
  */
 static void console_msr_handler(struct irq_work *iwp)
 {
