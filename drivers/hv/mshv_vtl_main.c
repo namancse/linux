@@ -226,6 +226,54 @@ static s64 mshv_snp_diag_ms(ktime_t start, ktime_t t)
 {
 	return t ? ktime_ms_delta(t, start) : -1;
 }
+
+static DEFINE_PER_CPU(ktime_t, mshv_snp_vtl0_since);
+static DEFINE_PER_CPU(ktime_t, mshv_snp_vtl0_reported);
+static DEFINE_PER_CPU(unsigned int, mshv_snp_vtl0_hvs);
+static atomic_long_t mshv_snp_vtl_return_skips;
+
+static void mshv_snp_stall_watchdog_fn(struct work_struct *work);
+static DECLARE_DELAYED_WORK(mshv_snp_stall_watchdog, mshv_snp_stall_watchdog_fn);
+
+/* Logs VTL2 APIC state of CPUs that have stayed in VTL0 for over 500ms. */
+static void mshv_snp_stall_watchdog_fn(struct work_struct *work)
+{
+	ktime_t now = ktime_get();
+	int cpu, i;
+
+	for_each_online_cpu(cpu) {
+		ktime_t since = READ_ONCE(*per_cpu_ptr(&mshv_snp_vtl0_since, cpu));
+		u32 irr[8], isr[8];
+
+		if (!since || ktime_ms_delta(now, since) < 500 ||
+		    *per_cpu_ptr(&mshv_snp_vtl0_reported, cpu) == since)
+			continue;
+		*per_cpu_ptr(&mshv_snp_vtl0_reported, cpu) = since;
+		for (i = 0; i < 8; i++) {
+			irr[i] = x2apic_savic_debug_read(cpu, APIC_IRR + i * 0x10);
+			isr[i] = x2apic_savic_debug_read(cpu, APIC_ISR + i * 0x10);
+		}
+		pr_warn("mshv_vtl: cpu%d in VTL0 for %lldms, hvs +%u, VTL2 tpr=%#x irr=%08x%08x%08x%08x%08x%08x%08x%08x isr=%08x%08x%08x%08x%08x%08x%08x%08x\n",
+			cpu, ktime_ms_delta(now, since),
+			per_cpu(irq_stat.counts[IRQ_COUNT_HYPERV_STIMER0], cpu) -
+				*per_cpu_ptr(&mshv_snp_vtl0_hvs, cpu),
+			x2apic_savic_debug_read(cpu, APIC_TASKPRI),
+			irr[7], irr[6], irr[5], irr[4], irr[3], irr[2], irr[1], irr[0],
+			isr[7], isr[6], isr[5], isr[4], isr[3], isr[2], isr[1], isr[0]);
+	}
+	{
+		static unsigned int ticks;
+		static long last_skips;
+		long skips = atomic_long_read(&mshv_snp_vtl_return_skips);
+
+		if (++ticks % 50 == 0 && skips != last_skips) {
+			pr_warn("mshv_vtl: skipped %ld VTL returns with a VTL2 interrupt pending\n",
+				skips);
+			last_skips = skips;
+		}
+	}
+	queue_delayed_work(system_unbound_wq, &mshv_snp_stall_watchdog, msecs_to_jiffies(100));
+}
 #endif
 
 /* SYNIC_OVERLAY_PAGE_MSR - internal, identical to hv_synic_simp */
@@ -2185,10 +2233,15 @@ static void mshv_vtl_switch_to_vtl0_irqoff(void)
 			 * be delivered before entering the lower VTL.
 			 */
 			this_cpu_write(mshv_snp_vtl_return_skipped, true);
+			atomic_long_inc(&mshv_snp_vtl_return_skips);
 		} else {
 			this_cpu_inc(mshv_snp_run_diag.entries);
 			this_cpu_write(mshv_vtl_lower_vtl_ran, true);
+			this_cpu_write(mshv_snp_vtl0_hvs,
+				       this_cpu_read(irq_stat.counts[IRQ_COUNT_HYPERV_STIMER0]));
+			WRITE_ONCE(*this_cpu_ptr(&mshv_snp_vtl0_since), ktime_get());
 			snp_mshv_vtl_return(target_vtl.use_target_vtl ? target_vtl.target_vtl : 0);
+			WRITE_ONCE(*this_cpu_ptr(&mshv_snp_vtl0_since), 0);
 			this_cpu_inc(num_vtl0_transitions);
 		}
 		return;
@@ -2796,7 +2849,11 @@ static int mshv_vtl_ioctl_return_to_lower_vtl(void)
 #ifdef CONFIG_SEV_GUEST
 	if (hv_isolation_type_snp()) {
 		struct mshv_snp_run_diag *d = this_cpu_ptr(&mshv_snp_run_diag);
+		static atomic_t watchdog_started;
 
+		if (!atomic_xchg(&watchdog_started, 1))
+			queue_delayed_work(system_unbound_wq, &mshv_snp_stall_watchdog,
+					   msecs_to_jiffies(100));
 		d->start = ktime_get();
 		d->iters = d->entries = d->halts = 0;
 		d->exits_intr = d->exits_hlt = d->exits_other = 0;

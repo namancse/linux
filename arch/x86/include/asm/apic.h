@@ -240,9 +240,11 @@ static inline u64 native_x2apic_icr_read(void)
 #if defined(CONFIG_AMD_SECURE_AVIC)
 extern void x2apic_savic_init_backing_page(void *backing_page);
 extern bool x2apic_savic_irq_pending(void);
+extern u32 x2apic_savic_debug_read(unsigned int cpu, unsigned int offset);
 #else
 static inline void x2apic_savic_init_backing_page(void *backing_page) {}
 static inline bool x2apic_savic_irq_pending(void) { return false; }
+static inline u32 x2apic_savic_debug_read(unsigned int cpu, unsigned int offset) { return ~0U; }
 #endif
 
 extern int x2apic_mode;

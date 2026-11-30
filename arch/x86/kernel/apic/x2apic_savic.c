@@ -392,6 +392,14 @@ bool x2apic_savic_irq_pending(void)
 }
 EXPORT_SYMBOL_GPL(x2apic_savic_irq_pending);
 
+/* Test-only: read a register from another CPU's Secure AVIC backing page. */
+u32 x2apic_savic_debug_read(unsigned int cpu, unsigned int offset)
+{
+	if (!savic_page)
+		return ~0U;
+	return READ_ONCE(*(u32 *)get_reg_bitmap(cpu, offset));
+}
+
 void x2apic_savic_init_backing_page(void *ap)
 {
 	u32 apic_id;
