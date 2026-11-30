@@ -390,6 +390,18 @@ void __init serial8250_register_ports(struct uart_driver *drv, struct device *de
 
 #ifdef CONFIG_SERIAL_8250_CONSOLE
 
+static bool legacy_console;
+module_param(legacy_console, bool, 0444);
+MODULE_PARM_DESC(legacy_console, "Use the legacy console instead of nbcon");
+
+static void univ8250_console_write(struct console *co, const char *s,
+				   unsigned int count)
+{
+	struct uart_8250_port *up = &serial8250_ports[co->index];
+
+	serial8250_console_write_legacy(up, s, count);
+}
+
 static void univ8250_console_write_atomic(struct console *co,
 					  struct nbcon_write_context *wctxt)
 {
@@ -535,6 +547,11 @@ static int __init univ8250_console_init(void)
 {
 	if (nr_uarts == 0)
 		return -ENODEV;
+
+	if (legacy_console) {
+		univ8250_console.write = univ8250_console_write;
+		univ8250_console.flags &= ~CON_NBCON;
+	}
 
 	serial8250_isa_init_ports();
 	register_console(&univ8250_console);
