@@ -3458,21 +3458,11 @@ static void __serial8250_console_write(struct uart_8250_port *up,
 		serial8250_console_byte_write(up, wctxt);
 }
 
-/*
- * Print a string to the serial port trying not to disturb
- * any possible real use of the port...
- */
-void serial8250_console_write(struct uart_8250_port *up,
-			      struct nbcon_write_context *wctxt,
-			      bool is_atomic)
+static unsigned int serial8250_console_setup_tx(struct uart_8250_port *up)
 {
 	struct uart_8250_em485 *em485 = up->em485;
 	struct uart_port *port = &up->port;
 	unsigned int ier;
-	bool use_fifo;
-
-	if (!nbcon_enter_unsafe(wctxt))
-		return;
 
 	/*
 	 * First, save the IER, then disable the interrupts. The special
@@ -3495,7 +3485,14 @@ void serial8250_console_write(struct uart_8250_port *up,
 		mdelay(port->rs485.delay_rts_before_send);
 	}
 
-	use_fifo = (up->capabilities & UART_CAP_FIFO) &&
+	return ier;
+}
+
+static bool serial8250_console_use_fifo(struct uart_8250_port *up)
+{
+	struct uart_port *port = &up->port;
+
+	return (up->capabilities & UART_CAP_FIFO) &&
 		/*
 		 * BCM283x requires to check the fifo
 		 * after each byte.
@@ -3514,6 +3511,26 @@ void serial8250_console_write(struct uart_8250_port *up,
 		 * if we don't use control flow.
 		 */
 		!uart_console_hwflow_active(&up->port);
+}
+
+/*
+ * Print a string to the serial port trying not to disturb
+ * any possible real use of the port...
+ */
+void serial8250_console_write(struct uart_8250_port *up,
+			      struct nbcon_write_context *wctxt,
+			      bool is_atomic)
+{
+	struct uart_8250_em485 *em485 = up->em485;
+	struct uart_port *port = &up->port;
+	unsigned int ier;
+	bool use_fifo;
+
+	if (!nbcon_enter_unsafe(wctxt))
+		return;
+
+	ier = serial8250_console_setup_tx(up);
+	use_fifo = serial8250_console_use_fifo(up);
 
 	nbcon_exit_unsafe(wctxt);
 
