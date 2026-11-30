@@ -666,31 +666,40 @@ static inline bool __uart_port_using_nbcon(struct uart_port *up)
 }
 
 /* Only for internal port lock wrapper usage. */
-static inline bool __uart_port_nbcon_try_acquire(struct uart_port *up)
+static inline bool __uart_port_using_legacy(struct uart_port *up)
 {
-	if (!__uart_port_using_nbcon(up))
-		return true;
+	lockdep_assert_held_once(&up->lock);
 
-	return nbcon_device_try_acquire(up->cons);
+	return uart_console(up) && !(up->cons->flags & CON_NBCON);
 }
 
 /* Only for internal port lock wrapper usage. */
-static inline void __uart_port_nbcon_acquire(struct uart_port *up)
+static inline bool __uart_port_console_try_acquire(struct uart_port *up)
 {
-	if (!__uart_port_using_nbcon(up))
-		return;
+	if (__uart_port_using_nbcon(up))
+		return nbcon_device_try_acquire(up->cons);
 
-	while (!nbcon_device_try_acquire(up->cons))
+	/* Lock-held diagnostics must not call the legacy console writer. */
+	if (__uart_port_using_legacy(up))
+		printk_deferred_enter();
+
+	return true;
+}
+
+/* Only for internal port lock wrapper usage. */
+static inline void __uart_port_console_acquire(struct uart_port *up)
+{
+	while (!__uart_port_console_try_acquire(up))
 		cpu_relax();
 }
 
 /* Only for internal port lock wrapper usage. */
-static inline void __uart_port_nbcon_release(struct uart_port *up)
+static inline void __uart_port_console_release(struct uart_port *up)
 {
-	if (!__uart_port_using_nbcon(up))
-		return;
-
-	nbcon_device_release(up->cons);
+	if (__uart_port_using_nbcon(up))
+		nbcon_device_release(up->cons);
+	else if (__uart_port_using_legacy(up))
+		printk_deferred_exit();
 }
 
 /**
@@ -700,7 +709,7 @@ static inline void __uart_port_nbcon_release(struct uart_port *up)
 static inline void uart_port_lock(struct uart_port *up)
 {
 	spin_lock(&up->lock);
-	__uart_port_nbcon_acquire(up);
+	__uart_port_console_acquire(up);
 }
 
 /**
@@ -710,7 +719,7 @@ static inline void uart_port_lock(struct uart_port *up)
 static inline void uart_port_lock_irq(struct uart_port *up)
 {
 	spin_lock_irq(&up->lock);
-	__uart_port_nbcon_acquire(up);
+	__uart_port_console_acquire(up);
 }
 
 /**
@@ -721,7 +730,7 @@ static inline void uart_port_lock_irq(struct uart_port *up)
 static inline void uart_port_lock_irqsave(struct uart_port *up, unsigned long *flags)
 {
 	spin_lock_irqsave(&up->lock, *flags);
-	__uart_port_nbcon_acquire(up);
+	__uart_port_console_acquire(up);
 }
 
 /**
@@ -735,7 +744,7 @@ static inline bool uart_port_trylock(struct uart_port *up)
 	if (!spin_trylock(&up->lock))
 		return false;
 
-	if (!__uart_port_nbcon_try_acquire(up)) {
+	if (!__uart_port_console_try_acquire(up)) {
 		spin_unlock(&up->lock);
 		return false;
 	}
@@ -755,7 +764,7 @@ static inline bool uart_port_trylock_irqsave(struct uart_port *up, unsigned long
 	if (!spin_trylock_irqsave(&up->lock, *flags))
 		return false;
 
-	if (!__uart_port_nbcon_try_acquire(up)) {
+	if (!__uart_port_console_try_acquire(up)) {
 		spin_unlock_irqrestore(&up->lock, *flags);
 		return false;
 	}
@@ -769,7 +778,7 @@ static inline bool uart_port_trylock_irqsave(struct uart_port *up, unsigned long
  */
 static inline void uart_port_unlock(struct uart_port *up)
 {
-	__uart_port_nbcon_release(up);
+	__uart_port_console_release(up);
 	spin_unlock(&up->lock);
 }
 
@@ -779,7 +788,7 @@ static inline void uart_port_unlock(struct uart_port *up)
  */
 static inline void uart_port_unlock_irq(struct uart_port *up)
 {
-	__uart_port_nbcon_release(up);
+	__uart_port_console_release(up);
 	spin_unlock_irq(&up->lock);
 }
 
@@ -790,7 +799,7 @@ static inline void uart_port_unlock_irq(struct uart_port *up)
  */
 static inline void uart_port_unlock_irqrestore(struct uart_port *up, unsigned long flags)
 {
-	__uart_port_nbcon_release(up);
+	__uart_port_console_release(up);
 	spin_unlock_irqrestore(&up->lock, flags);
 }
 

@@ -4269,7 +4269,7 @@ static int unregister_console_locked(struct console *console)
 	if (res < 0)
 		return res;
 	if (res > 0)
-		return 0;
+		return console->exit ? console->exit(console) : 0;
 
 	if (!console_is_registered_locked(console))
 		res = -ENODEV;

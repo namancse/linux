@@ -172,8 +172,8 @@ extern void printk_force_console_exit(void);
 
 /*
  * The printk_deferred_enter/exit macros are available only as a hack for
- * some code paths that need to defer all printk console printing. Interrupts
- * must be disabled for the deferred duration.
+ * some code paths that need to defer all printk console printing. CPU
+ * migration must be disabled for the deferred duration.
  */
 #define printk_deferred_enter() __printk_deferred_enter()
 #define printk_deferred_exit() __printk_deferred_exit()

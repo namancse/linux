@@ -9,6 +9,7 @@
 #include <linux/cpumask.h>
 #include <linux/printk.h>
 #include <linux/kprobes.h>
+#include <linux/export.h>
 
 #include "internal.h"
 
@@ -49,12 +50,14 @@ void __printk_deferred_enter(void)
 	cant_migrate();
 	__printk_safe_enter();
 }
+EXPORT_SYMBOL_GPL(__printk_deferred_enter);
 
 void __printk_deferred_exit(void)
 {
 	cant_migrate();
 	__printk_safe_exit();
 }
+EXPORT_SYMBOL_GPL(__printk_deferred_exit);
 
 bool is_printk_legacy_deferred(void)
 {

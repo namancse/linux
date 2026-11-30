@@ -3619,10 +3619,13 @@ void serial8250_console_write_legacy(struct uart_8250_port *up, const char *s,
 
 	touch_nmi_watchdog();
 
-	if (oops_in_progress)
-		locked = uart_port_trylock_irqsave(port, &flags);
-	else
+	if (oops_in_progress) {
+		/* RT trylocks can acquire an internal raw lock. */
+		locked = !IS_ENABLED(CONFIG_PREEMPT_RT) &&
+			 uart_port_trylock_irqsave(port, &flags);
+	} else {
 		uart_port_lock_irqsave(port, &flags);
+	}
 
 	/* Without the port lock, RS485 state may be freed concurrently. */
 	em485 = locked ? up->em485 : NULL;
