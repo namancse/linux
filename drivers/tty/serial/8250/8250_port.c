@@ -727,7 +727,7 @@ static void serial8250_clear_interrupts(struct uart_port *port)
 }
 
 /*
- * Only to be directly used by serial8250_console_write() and
+ * Only to be directly used by the console writers and
  * serial8250_put_poll_char(), which do not require the port lock.
  * Use serial8250_clear_IER() instead for all other cases.
  */
@@ -3352,6 +3352,8 @@ static void serial8250_console_restore(struct uart_8250_port *up)
  *
  * It sends fifosize bytes and then waits for the fifo
  * to get empty.
+ *
+ * A NULL write context is used for legacy printing under the console lock.
  */
 static void __serial8250_console_fifo_write(struct uart_8250_port *up,
 					    struct nbcon_write_context *wctxt,
@@ -3373,7 +3375,7 @@ static void __serial8250_console_fifo_write(struct uart_8250_port *up,
 		 * must be aborted since the string data is no longer valid.
 		 */
 		for (i = 0; i < fifosize && s != end; ++i) {
-			if (!nbcon_enter_unsafe(wctxt))
+			if (wctxt && !nbcon_enter_unsafe(wctxt))
 				return;
 
 			if (*s == '\n' && !cr_sent) {
@@ -3384,7 +3386,8 @@ static void __serial8250_console_fifo_write(struct uart_8250_port *up,
 				cr_sent = false;
 			}
 
-			nbcon_exit_unsafe(wctxt);
+			if (wctxt)
+				nbcon_exit_unsafe(wctxt);
 		}
 		tx_count = i;
 	}
@@ -3469,6 +3472,8 @@ static unsigned int serial8250_console_setup_tx(struct uart_8250_port *up)
 	 * variant to clear the IER is used because emergency and panic
 	 * printing is synchronized only by nbcon ownership without
 	 * holding the port lock.
+	 *
+	 * Legacy oops printing may also proceed without the port lock.
 	 */
 	ier = serial_port_in(port, UART_IER);
 	__serial8250_clear_IER(up);
@@ -3595,6 +3600,58 @@ void serial8250_console_write(struct uart_8250_port *up,
 	}
 
 	nbcon_exit_unsafe(wctxt);
+}
+
+/*
+ * The console_lock must be held when we get here.
+ *
+ * The device is assumed to be powered up; runtime PM is not used here.
+ */
+void serial8250_console_write_legacy(struct uart_8250_port *up, const char *s,
+				     unsigned int count)
+{
+	struct uart_8250_em485 *em485 = up->em485;
+	struct uart_port *port = &up->port;
+	unsigned long flags;
+	unsigned int ier;
+	bool locked = true;
+
+	touch_nmi_watchdog();
+
+	if (oops_in_progress)
+		locked = uart_port_trylock_irqsave(port, &flags);
+	else
+		uart_port_lock_irqsave(port, &flags);
+
+	ier = serial8250_console_setup_tx(up);
+
+	if (likely(serial8250_console_use_fifo(up)))
+		__serial8250_console_fifo_write(up, NULL, s, count);
+	else
+		uart_console_write(port, s, count, serial8250_console_wait_putchar);
+
+	serial8250_wait_for_xmitr(up, UART_LSR_BOTH_EMPTY);
+
+	if (em485) {
+		mdelay(port->rs485.delay_rts_after_send);
+		if (em485->tx_stopped)
+			up->rs485_stop_tx(up, false);
+	}
+
+	serial_port_out(port, UART_IER, ier);
+
+	/*
+	 *	The receive handling will happen properly because the
+	 *	receive ready bit will still be set; it is not cleared
+	 *	on read.  However, modem control will not, we must
+	 *	call it if we have saved something in the saved flags
+	 *	while processing with interrupts off.
+	 */
+	if (up->msr_saved_flags)
+		serial8250_modem_status(up);
+
+	if (locked)
+		uart_port_unlock_irqrestore(port, flags);
 }
 
 static unsigned int probe_baud(struct uart_port *port)

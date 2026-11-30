@@ -97,6 +97,19 @@ In addition, the following text indicates that the option
 
 Kernel parameters
 
+	8250.legacy_console=
+			[HW] Use the legacy console write path for the universal
+			8250/16550 ttyS console instead of nbcon.
+			Requires CONFIG_SERIAL_8250_CONSOLE.
+			Format: <bool>
+			Default: 0 (nbcon)
+			The mode is selected before console registration and
+			cannot be changed at runtime. Early consoles and drivers
+			with separate console implementations are not affected.
+			On non-PREEMPT_RT kernels, legacy printing normally runs
+			in the caller's context.
+			PREEMPT_RT kernels still use the legacy printer thread.
+
 	accept_memory=  [MM]
 			Format: { eager | lazy }
 			default: lazy
