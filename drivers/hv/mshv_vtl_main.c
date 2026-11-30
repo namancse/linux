@@ -231,6 +231,9 @@ static DEFINE_PER_CPU(ktime_t, mshv_snp_vtl0_since);
 static DEFINE_PER_CPU(ktime_t, mshv_snp_vtl0_reported);
 static DEFINE_PER_CPU(unsigned int, mshv_snp_vtl0_hvs);
 static atomic_long_t mshv_snp_vtl_return_skips;
+static DEFINE_PER_CPU(u32, mshv_snp_vtl0_entry_irr7);
+static DEFINE_PER_CPU(ktime_t, mshv_snp_kicked_since);
+static DEFINE_PER_CPU(ktime_t, mshv_snp_kick_time);
 
 static void mshv_snp_stall_watchdog_fn(struct work_struct *work);
 static DECLARE_DELAYED_WORK(mshv_snp_stall_watchdog, mshv_snp_stall_watchdog_fn);
@@ -243,7 +246,22 @@ static void mshv_snp_stall_watchdog_fn(struct work_struct *work)
 
 	for_each_online_cpu(cpu) {
 		ktime_t since = READ_ONCE(*per_cpu_ptr(&mshv_snp_vtl0_since, cpu));
+		ktime_t kicked = *per_cpu_ptr(&mshv_snp_kicked_since, cpu);
 		u32 irr[8], isr[8];
+
+		if (kicked) {
+			s64 ms = ktime_ms_delta(now, *per_cpu_ptr(&mshv_snp_kick_time, cpu));
+
+			if (since != kicked) {
+				pr_warn("mshv_vtl: cpu%d left VTL0 within %lldms of a reschedule IPI\n",
+					cpu, ms);
+				*per_cpu_ptr(&mshv_snp_kicked_since, cpu) = 0;
+			} else if (ms >= 1000) {
+				pr_warn("mshv_vtl: cpu%d still in VTL0 %lldms after a reschedule IPI, irr7=%08x\n",
+					cpu, ms, x2apic_savic_debug_read(cpu, APIC_IRR + 0x70));
+				*per_cpu_ptr(&mshv_snp_kicked_since, cpu) = 0;
+			}
+		}
 
 		if (!since || ktime_ms_delta(now, since) < 500 ||
 		    *per_cpu_ptr(&mshv_snp_vtl0_reported, cpu) == since)
@@ -253,13 +271,17 @@ static void mshv_snp_stall_watchdog_fn(struct work_struct *work)
 			irr[i] = x2apic_savic_debug_read(cpu, APIC_IRR + i * 0x10);
 			isr[i] = x2apic_savic_debug_read(cpu, APIC_ISR + i * 0x10);
 		}
-		pr_warn("mshv_vtl: cpu%d in VTL0 for %lldms, hvs +%u, VTL2 tpr=%#x irr=%08x%08x%08x%08x%08x%08x%08x%08x isr=%08x%08x%08x%08x%08x%08x%08x%08x\n",
+		pr_warn("mshv_vtl: cpu%d in VTL0 for %lldms, hvs +%u, entry irr7=%08x, VTL2 tpr=%#x irr=%08x%08x%08x%08x%08x%08x%08x%08x isr=%08x%08x%08x%08x%08x%08x%08x%08x\n",
 			cpu, ktime_ms_delta(now, since),
 			per_cpu(irq_stat.counts[IRQ_COUNT_HYPERV_STIMER0], cpu) -
 				*per_cpu_ptr(&mshv_snp_vtl0_hvs, cpu),
+			*per_cpu_ptr(&mshv_snp_vtl0_entry_irr7, cpu),
 			x2apic_savic_debug_read(cpu, APIC_TASKPRI),
 			irr[7], irr[6], irr[5], irr[4], irr[3], irr[2], irr[1], irr[0],
 			isr[7], isr[6], isr[5], isr[4], isr[3], isr[2], isr[1], isr[0]);
+		*per_cpu_ptr(&mshv_snp_kicked_since, cpu) = since;
+		*per_cpu_ptr(&mshv_snp_kick_time, cpu) = ktime_get();
+		__apic_send_IPI(cpu, RESCHEDULE_VECTOR);
 	}
 	{
 		static unsigned int ticks;
@@ -2240,6 +2262,8 @@ static void mshv_vtl_switch_to_vtl0_irqoff(void)
 			this_cpu_write(mshv_snp_vtl0_hvs,
 				       this_cpu_read(irq_stat.counts[IRQ_COUNT_HYPERV_STIMER0]));
 			WRITE_ONCE(*this_cpu_ptr(&mshv_snp_vtl0_since), ktime_get());
+			this_cpu_write(mshv_snp_vtl0_entry_irr7,
+				       x2apic_savic_debug_read(smp_processor_id(), APIC_IRR + 0x70));
 			snp_mshv_vtl_return(target_vtl.use_target_vtl ? target_vtl.target_vtl : 0);
 			WRITE_ONCE(*this_cpu_ptr(&mshv_snp_vtl0_since), 0);
 			this_cpu_inc(num_vtl0_transitions);
