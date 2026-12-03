@@ -56,6 +56,10 @@ void __printk_deferred_exit(void)
 {
 	cant_migrate();
 	__printk_safe_exit();
+
+	/* An interrupt may have consumed the flush request while deferred. */
+	if (!this_cpu_read(printk_context) && !console_irqwork_blocked)
+		defer_console_output();
 }
 EXPORT_SYMBOL_GPL(__printk_deferred_exit);
 

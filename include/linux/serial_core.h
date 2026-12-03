@@ -670,7 +670,8 @@ static inline bool __uart_port_using_legacy(struct uart_port *up)
 {
 	lockdep_assert_held_once(&up->lock);
 
-	return uart_console(up) && !(up->cons->flags & CON_NBCON);
+	/* Unlike the console index, the pointer is stable under the port lock. */
+	return up->cons && !(up->cons->flags & CON_NBCON);
 }
 
 /* Only for internal port lock wrapper usage. */
@@ -694,12 +695,27 @@ static inline void __uart_port_console_acquire(struct uart_port *up)
 }
 
 /* Only for internal port lock wrapper usage. */
-static inline void __uart_port_console_release(struct uart_port *up)
+static inline bool __uart_port_console_release(struct uart_port *up)
 {
+	if (__uart_port_using_legacy(up)) {
+		/* Keep deferral on this CPU until after the port is unlocked. */
+		migrate_disable();
+		return true;
+	}
+
 	if (__uart_port_using_nbcon(up))
 		nbcon_device_release(up->cons);
-	else if (__uart_port_using_legacy(up))
+
+	return false;
+}
+
+/* Only for internal port lock wrapper usage, after releasing the port lock. */
+static inline void __uart_port_console_exit(bool deferred)
+{
+	if (deferred) {
 		printk_deferred_exit();
+		migrate_enable();
+	}
 }
 
 /**
@@ -778,8 +794,10 @@ static inline bool uart_port_trylock_irqsave(struct uart_port *up, unsigned long
  */
 static inline void uart_port_unlock(struct uart_port *up)
 {
-	__uart_port_console_release(up);
+	bool deferred = __uart_port_console_release(up);
+
 	spin_unlock(&up->lock);
+	__uart_port_console_exit(deferred);
 }
 
 /**
@@ -788,8 +806,10 @@ static inline void uart_port_unlock(struct uart_port *up)
  */
 static inline void uart_port_unlock_irq(struct uart_port *up)
 {
-	__uart_port_console_release(up);
+	bool deferred = __uart_port_console_release(up);
+
 	spin_unlock_irq(&up->lock);
+	__uart_port_console_exit(deferred);
 }
 
 /**
@@ -799,8 +819,10 @@ static inline void uart_port_unlock_irq(struct uart_port *up)
  */
 static inline void uart_port_unlock_irqrestore(struct uart_port *up, unsigned long flags)
 {
-	__uart_port_console_release(up);
+	bool deferred = __uart_port_console_release(up);
+
 	spin_unlock_irqrestore(&up->lock, flags);
+	__uart_port_console_exit(deferred);
 }
 
 DEFINE_GUARD(uart_port_lock, struct uart_port *, uart_port_lock(_T), uart_port_unlock(_T));

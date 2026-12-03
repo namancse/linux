@@ -4268,8 +4268,10 @@ static int unregister_console_locked(struct console *console)
 	res = _braille_unregister_console(console);
 	if (res < 0)
 		return res;
-	if (res > 0)
+	if (res > 0) {
+		console_srcu_write_flags(console, console->flags & ~CON_ENABLED);
 		return console->exit ? console->exit(console) : 0;
+	}
 
 	if (!console_is_registered_locked(console))
 		res = -ENODEV;

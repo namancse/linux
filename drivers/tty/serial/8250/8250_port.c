@@ -3462,7 +3462,7 @@ static void __serial8250_console_write(struct uart_8250_port *up,
 }
 
 static unsigned int serial8250_console_setup_tx(struct uart_8250_port *up,
-						struct uart_8250_em485 *em485)
+						bool rs485, bool tx_stopped)
 {
 	struct uart_port *port = &up->port;
 	unsigned int ier;
@@ -3484,8 +3484,8 @@ static unsigned int serial8250_console_setup_tx(struct uart_8250_port *up,
 		up->canary = 0;
 	}
 
-	if (em485) {
-		if (em485->tx_stopped)
+	if (rs485) {
+		if (tx_stopped)
 			up->rs485_start_tx(up, false);
 		mdelay(port->rs485.delay_rts_before_send);
 	}
@@ -3535,7 +3535,7 @@ void serial8250_console_write(struct uart_8250_port *up,
 		return;
 
 	em485 = up->em485;
-	ier = serial8250_console_setup_tx(up, em485);
+	ier = serial8250_console_setup_tx(up, em485, em485 && em485->tx_stopped);
 	use_fifo = serial8250_console_use_fifo(up);
 
 	nbcon_exit_unsafe(wctxt);
@@ -3611,10 +3611,10 @@ void serial8250_console_write(struct uart_8250_port *up,
 void serial8250_console_write_legacy(struct uart_8250_port *up, const char *s,
 				     unsigned int count)
 {
-	struct uart_8250_em485 *em485;
 	struct uart_port *port = &up->port;
 	unsigned long flags;
 	unsigned int ier;
+	bool rs485, tx_stopped;
 	bool locked = true;
 
 	touch_nmi_watchdog();
@@ -3627,9 +3627,16 @@ void serial8250_console_write_legacy(struct uart_8250_port *up, const char *s,
 		uart_port_lock_irqsave(port, &flags);
 	}
 
-	/* Without the port lock, RS485 state may be freed concurrently. */
-	em485 = locked ? up->em485 : NULL;
-	ier = serial8250_console_setup_tx(up, em485);
+	if (locked && !in_nmi()) {
+		rs485 = up->em485;
+		tx_stopped = rs485 && up->em485->tx_stopped;
+	} else {
+		/* UP trylocks do not protect em485 against an interrupted free. */
+		rs485 = (READ_ONCE(port->rs485.flags) & SER_RS485_ENABLED) &&
+			up->rs485_start_tx && up->rs485_stop_tx;
+		tx_stopped = true;
+	}
+	ier = serial8250_console_setup_tx(up, rs485, tx_stopped);
 
 	if (likely(serial8250_console_use_fifo(up)))
 		__serial8250_console_fifo_write(up, NULL, s, count);
@@ -3638,9 +3645,9 @@ void serial8250_console_write_legacy(struct uart_8250_port *up, const char *s,
 
 	serial8250_wait_for_xmitr(up, UART_LSR_BOTH_EMPTY);
 
-	if (em485) {
+	if (rs485) {
 		mdelay(port->rs485.delay_rts_after_send);
-		if (em485->tx_stopped)
+		if (tx_stopped)
 			up->rs485_stop_tx(up, false);
 	}
 

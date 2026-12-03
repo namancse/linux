@@ -365,6 +365,16 @@ struct uart_8250_port *serial8250_setup_port(int index)
 	return up;
 }
 
+static bool serial8250_console_active(struct uart_port *port)
+{
+	if (uart_console_registered(port))
+		return true;
+
+	/* Braille consoles are enabled but are not on the console list. */
+	return uart_console(port) &&
+		(port->cons->flags & (CON_BRL | CON_ENABLED)) == (CON_BRL | CON_ENABLED);
+}
+
 void __init serial8250_register_ports(struct uart_driver *drv, struct device *dev)
 {
 	int i;
@@ -380,7 +390,7 @@ void __init serial8250_register_ports(struct uart_driver *drv, struct device *de
 
 		up->port.dev = dev;
 
-		if (uart_console_registered(&up->port))
+		if (serial8250_console_active(&up->port))
 			pm_runtime_get_sync(up->port.dev);
 
 		serial8250_apply_quirks(up);
@@ -868,7 +878,7 @@ static int __serial8250_register_8250_port(struct uart_8250_port *uart,
 
 	/* Check the type (again)! It might have changed by the port.type assignment above. */
 	if (uart->port.type != PORT_8250_CIR) {
-		if (uart_console_registered(&uart->port))
+		if (serial8250_console_active(&uart->port))
 			pm_runtime_get_sync(uart->port.dev);
 
 		if (serial8250_isa_config != NULL)
