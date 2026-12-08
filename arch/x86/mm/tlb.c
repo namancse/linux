@@ -920,6 +920,14 @@ void switch_mm_irqs_off(struct mm_struct *unused, struct mm_struct *next,
 		this_cpu_write(cpu_tlbstate.loaded_mm, LOADED_MM_SWITCHING);
 
 		/*
+		 * Paravirt flushes that bypass flush_tlb_func() never clear
+		 * stale bits, so clear this CPU from the previous mm now.
+		 */
+		if (tlb_cpumask_eager_clear && prev != &init_mm &&
+		    !is_notrack_mm(prev))
+			cpumask_clear_cpu(cpu, mm_cpumask(prev));
+
+		/*
 		 * Make sure this CPU is set in mm_cpumask() such that we'll
 		 * receive invalidation IPIs.
 		 *
@@ -1328,6 +1336,8 @@ static bool should_trim_cpumask(struct mm_struct *mm)
 
 DEFINE_PER_CPU_SHARED_ALIGNED(struct tlb_state_shared, cpu_tlbstate_shared);
 EXPORT_PER_CPU_SYMBOL(cpu_tlbstate_shared);
+
+bool tlb_cpumask_eager_clear __ro_after_init;
 
 STATIC_NOPV void native_flush_tlb_multi(const struct cpumask *cpumask,
 					 const struct flush_tlb_info *info)

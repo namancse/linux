@@ -264,6 +264,9 @@ void flush_tlb_one_kernel(unsigned long addr);
 void flush_tlb_multi(const struct cpumask *cpumask,
 		      const struct flush_tlb_info *info);
 
+/* Set by paravirt flush_tlb_multi() implementations that skip flush_tlb_func(). */
+extern bool tlb_cpumask_eager_clear;
+
 static inline bool is_dyn_asid(u16 asid)
 {
 	return asid < TLB_NR_DYN_ASIDS;

@@ -2191,6 +2191,7 @@ void __init xen_init_mmu_ops(void)
 	pv_ops.mmu.flush_tlb_kernel = xen_flush_tlb;
 	pv_ops.mmu.flush_tlb_one_user = xen_flush_tlb_one_user;
 	pv_ops.mmu.flush_tlb_multi = xen_flush_tlb_multi;
+	tlb_cpumask_eager_clear = true;
 	pv_ops.mmu.pgd_alloc = xen_pgd_alloc;
 	pv_ops.mmu.pgd_free = xen_pgd_free;
 	pv_ops.mmu.alloc_pte = xen_alloc_pte_init;
